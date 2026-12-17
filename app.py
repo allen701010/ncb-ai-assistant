@@ -22,10 +22,20 @@ with st.sidebar:
             if api_key:
                 try:
                     test_client = genai.Client(api_key=api_key)
-                    models = test_client.models.list()
-                    st.success("✅ 連線成功")
-                except Exception as e: st.error(f"連線失敗: {e}")
-            else: st.warning("請先設定 Key")
+                    models = list(test_client.models.list())
+                    available = [
+                        (getattr(m, "name", "") or "").replace("models/", "")
+                        for m in models
+                        if "generateContent" in (getattr(m, "supported_actions", None) or [])
+                    ]
+                    st.success(f"✅ 連線成功（偵測到 {len(available)} 個可用生成模型）")
+                    if available:
+                        with st.expander("查看此金鑰可用模型"):
+                            st.code("\n".join(available))
+                except Exception as e:
+                    st.error(f"連線失敗: {e}")
+            else:
+                st.warning("請先設定 Key")
     
     with col_clear:
         if st.button("🧹 清除紀錄"):
@@ -74,43 +84,56 @@ if prompt:
     st.session_state.chat_history.append({"role": "user", "content": prompt})
     with st.chat_message("user"): st.markdown(prompt)
 
-    # 定義路由優先順序
+    # 定義路由優先順序（依序從免費/輕量級切換至高階備援模型）
     model_priority = [
-        'gemini-2.0-flash-exp',      # 1. 免費優先
-        'gemini-3-flash-preview',    # 2. 付費 Flash 備援
-        'gemini-3-pro-preview'       # 3. 最終 Pro 方案
+        'gemini-3.5-flash-lite',     # 1. 輕量快速（免費優先）
+        'gemini-4-hydrogen',         # 2. Gemini 4 高效模型（支援免費額度）
+        'gemini-3.8-flash',          # 3. Gemini 3.8 Flash 備援
+        'gemini-3.6-flash',          # 4. Gemini 3.6 Flash 備援
+        'gemini-3-flash-preview',    # 5. Gemini 3 Flash Preview 備援
+        'gemini-3.1-pro-preview',    # 6. Gemini 3.1 Pro 備援
+        'gemini-4-neon',             # 7. Gemini 4 Neon 高階備援
     ]
 
     try:
         client = genai.Client(api_key=api_key)
         response = None
         used_model = ""
+        skipped_models = []
 
         with st.chat_message("assistant"):
+            status_placeholder = st.empty()
             with st.spinner("查閱指引中..."):
                 for model_id in model_priority:
                     try:
                         res = client.models.generate_content(
                             model=model_id,
                             contents=prompt,
-                            config=types.GenerateContentConfig(system_instruction=SYSTEM_INSTRUCTION, temperature=0.1)
+                            config=types.GenerateContentConfig(system_instruction=SYSTEM_INSTRUCTION)
                         )
                         response = res
                         used_model = model_id
                         break
                     except Exception as e:
-                        # 只有遇到配額用盡(429)或模型不存在(404)時才顯示提示並切換
-                        if "429" in str(e) or "404" in str(e):
-                            st.warning(f"⚠️ {model_id} 目前無法使用（配額用盡或維護中），正在自動切換至下一順位模型...")
+                        err_msg = str(e)
+                        # 遇到配額用盡(429)、模型不存在/已停用(404)或無權限(403)時切換下一順位
+                        if any(code in err_msg for code in ("429", "404", "403", "RESOURCE_EXHAUSTED", "NOT_FOUND", "PERMISSION_DENIED")):
+                            skipped_models.append(model_id)
+                            status_placeholder.warning(f"⚠️ {model_id} 目前無法使用（配額用盡、無權限或已停用），正在自動切換至下一順位模型...")
                             continue
-                        else: raise e
+                        else:
+                            raise e
 
+                status_placeholder.empty()
                 if response:
-                    st.caption(f"✨ 驅動模型: {used_model}")
+                    caption_text = f"✨ 驅動模型: {used_model}"
+                    if skipped_models:
+                        caption_text += f"（已略過: {', '.join(skipped_models)}）"
+                    st.caption(caption_text)
                     st.markdown(response.text)
                     st.session_state.chat_history.append({"role": "assistant", "content": response.text})
                 else:
-                    st.error("❌ 所有模型配額皆已耗盡，請點擊「清除紀錄」並等一分鐘後再試。")
+                    st.error(f"❌ 所有備援模型皆無法使用（已嘗試: {', '.join(model_priority)}），請確認 API Key 權限與配額，或點擊「清除紀錄」後稍候再試。")
 
     except Exception as e:
         st.error(f"發生錯誤：{e}")
